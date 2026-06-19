@@ -1,6 +1,6 @@
 ---
 name: olostep
-description: Olostep web scraping and data extraction API reference. Use when building with Olostep, calling /v1/scrapes, /v1/searches, /v1/answers, /v1/maps, /v1/batches, /v1/crawls, /v1/retrieve, /v1/files, /v1/schedules, or working with web scraping, search, or AI answer endpoints.
+description: Olostep web scraping and data extraction API reference. Use when building with Olostep, calling /v1/scrapes, /v1/searches, /v1/answers, /v1/maps, /v1/batches, /v1/crawls, /v1/retrieve, /v1/files, /v1/schedules, /v1/monitors, or working with web scraping, search, AI answers, or monitor and alerting endpoints.
 ---
 
 # Olostep API — Complete Technical Reference
@@ -473,6 +473,213 @@ await batch.waitTillDone();
 for await (const item of batch.items()) { /* ... */ }
 const content = await client.retrieve(retrieveId, 'markdown');
 ```
+
+---
+
+## 12. Monitors: `POST /v1/monitors`
+
+Schedule a recurring web monitor from a natural-language query. Olostep visits the target on a configurable schedule, snapshots the page, detects changes, and notifies via email, Slack, SMS, or webhook.
+
+### Create — `POST /v1/monitors`
+
+Returns `202` immediately with `status: provisioning`. Transitions to `active` within a minute once the shadow agent and schedule are ready.
+
+```json
+{
+  "query": "Alert me when the pricing on stripe.com changes",   // REQUIRED
+  "frequency": "every day at 9am",                              // Natural language, min 10 min, default "every hour"
+  "source_policy": {                                            // Optional — scope the URLs fetched
+    "include_urls": ["https://stripe.com/pricing"],
+    "exclude_urls": [],
+    "include_domains": [],
+    "exclude_domains": []
+  },
+  "notification": {
+    "events": ["changed", "first_snapshot"],                    // Default when channels are set
+    "channels": [
+      { "type": "email",  "target": "you@example.com" },
+      { "type": "slack",  "target": "https://hooks.slack.com/..." },
+      { "type": "sms",    "target": "+15551234567" }            // E.164
+    ]
+  },
+  "webhook": { "url": "https://your-endpoint.example.com/hook" }, // POST on each run, unsigned
+  "output_schema": { "type": "object", "properties": { "price": { "type": "number" } } },
+  "metadata": { "env": "prod" }
+}
+```
+
+Response shape (same for all write operations):
+
+```json
+{
+  "id": "monitor_abc123",
+  "object": "monitor",
+  "status": "provisioning",               // provisioning | active | paused | failed | deleted
+  "query": "Alert me when ...",
+  "schedule": {
+    "frequency": "every day at 9am",
+    "cron": "0 9 * * ? *",
+    "timezone": "UTC",
+    "next_run_at": null                   // ISO 8601 when active, null otherwise
+  },
+  "notification": { "events": ["changed","first_snapshot"], "channels": [...] },
+  "webhook": { "url": "https://..." },
+  "source_policy": { "include_urls": ["https://stripe.com/pricing"], ... },
+  "output_schema": null,
+  "metadata": {},
+  "agent": { "id": "agent_forward_deployed_0_fda_xyz" },
+  "last_run": null,                       // MonitorLastRun on GET only
+  "total_count": null,                    // integer on GET only
+  "error_message": null,
+  "created": 1760327323,                  // Unix seconds
+  "updated": 1760327323
+}
+```
+
+### List — `GET /v1/monitors`
+
+```
+GET /v1/monitors?include_deleted=true   // include_deleted must be the literal string "true"
+```
+
+Response: `{ "monitors": [...], "count": N }`
+
+### Get — `GET /v1/monitors/{monitor_id}`
+
+```
+GET /v1/monitors/monitor_abc123?include_total_count=false&include-diagram=true
+```
+
+Adds `last_run` (most recent run summary) and `total_count` (total snapshot events).
+`include-diagram=true` adds a `mermaid_diagram` string for the workflow DAG.
+
+### Update — `POST /v1/monitors/{monitor_id}` (not PATCH)
+
+Only `frequency`, `notification`, `webhook`, and `metadata` are mutable. Other keys are silently ignored.
+- Frequency changes recreate the EventBridge schedule.
+- Returns `409` while status is `provisioning`.
+- Pass `"webhook": null` to remove a configured webhook.
+- `metadata` uses Stripe-style merge: empty-string values delete individual keys.
+
+### Pause — `POST /v1/monitors/{monitor_id}/pause`
+
+Disables future scheduled runs. Returns the monitor with `status: paused`.
+
+### Resume — `POST /v1/monitors/{monitor_id}/resume`
+
+Re-enables scheduled runs. Returns the monitor with `status: active`.
+
+### Delete — `DELETE /v1/monitors/{monitor_id}`
+
+Soft-deletes the monitor and removes its EventBridge schedule and shadow agent. Returns `status: deleted`. Double-delete returns `400`.
+
+### Events — `GET /v1/monitors/{monitor_id}/events`
+
+Lists snapshot events newest-first. Supports cursor pagination.
+
+```
+GET /v1/monitors/monitor_abc123/events?limit=25&cursor=eyJj...&count_only=true
+```
+
+Response:
+
+```json
+{
+  "data": [
+    {
+      "id": "run_xyz789",
+      "run_id": "run_xyz789",
+      "created": 1760327323,              // Unix seconds
+      "changed": false,
+      "summary": "No changes detected.",
+      "snapshot_url": "https://olostep-monitor-snapshots.s3.amazonaws.com/snap_abc?..."
+    }
+  ],
+  "has_more": false,
+  "next_cursor": null,
+  "total_count": 5                        // present on first page only; omitted on cursor pages
+}
+```
+
+`count_only=true` returns only `total_count` with an empty `data` array.
+`snapshot_url` is a pre-signed S3 URL (7-day expiry).
+
+### SDK usage
+
+Python:
+
+```python
+# Create
+monitor = await client.monitors.create(
+    "Watch the Stripe status page for incidents",
+    frequency="every hour",
+    source_policy={"include_urls": ["https://status.stripe.com"]},
+    notification={"channels": [{"type": "email", "target": "you@example.com"}]},
+)
+
+# List
+result = await client.monitors.list()
+for m in result:
+    print(m.id, m.status)
+
+# Get
+monitor = await client.monitors.get("monitor_abc123")
+print(monitor.last_run.change_detected)
+
+# Pause / resume / delete
+await client.monitors.pause("monitor_abc123")
+await client.monitors.resume("monitor_abc123")
+await client.monitors.delete("monitor_abc123")
+
+# Events
+events = await client.monitors.events("monitor_abc123", limit=25)
+for ev in events:
+    print(ev["changed"], ev["summary"])
+if events.has_more:
+    next_page = await client.monitors.events("monitor_abc123", cursor=events.next_cursor)
+```
+
+Node.js:
+
+```typescript
+const client = new Olostep({ apiKey: '...' });
+
+const monitor = await client.monitors.create({
+  query: "Watch the Stripe status page for incidents",
+  frequency: "every hour",
+  notification: { channels: [{ type: "email", target: "you@example.com" }] },
+});
+
+const list = await client.monitors.list();
+for (const m of list) { console.log(m.id, m.status); }
+
+const m = await client.monitors.get("monitor_abc123");
+console.log(m.last_run?.change_detected);
+
+await client.monitors.pause("monitor_abc123");
+await client.monitors.resume("monitor_abc123");
+await client.monitors.delete("monitor_abc123");
+
+// Remove webhook on update
+await client.monitors.update("monitor_abc123", { webhook: null });
+
+const events = await client.monitors.events("monitor_abc123", { limit: 25 });
+for (const ev of events) { console.log(ev.changed, ev.summary); }
+```
+
+CLI:
+
+```bash
+olostep monitor create "Watch the Stripe status page" --frequency "every hour" --notification-email you@example.com
+olostep monitor list
+olostep monitor get monitor_abc123
+olostep monitor pause monitor_abc123
+olostep monitor resume monitor_abc123
+olostep monitor delete monitor_abc123
+olostep monitor events monitor_abc123 --limit 25
+```
+
+**Pricing:** each monitor run costs credits proportional to the pages fetched (same as a scrape).
 
 ---
 
